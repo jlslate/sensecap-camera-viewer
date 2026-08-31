@@ -1226,12 +1226,89 @@ bool          processing    = false;
 unsigned long debounceMs    = DEBOUNCE_MS;
 unsigned long saverMs       = SCREENSAVER_TIMEOUT_MS;
 
+// Every image that reaches the screen via a NAS fetch begins as an inbound
+// request to /motion or /trigger — nothing in loop() ever fetches on its own
+// (the only other way to light the panel is showHistoryOffset(), which
+// replays a cached frame after a touch and never talks to the network). So
+// when frames appear that no enabled Action Rule can account for, the only
+// question worth asking is "who called us, if anyone". Keep the last few
+// callers with their source IP so that can be answered after the fact, over
+// the network, without a USB cable attached to the thing.
+#define TRIGGER_LOG_LEN 16
+struct TriggerLogEntry {
+    unsigned long uptimeMs;  // millis() at the hit — always valid
+    time_t        wallTime;  // 0 until NTP has set the clock
+    const char   *path;      // "/motion" or "/trigger" (string literal)
+    String        client;    // source IP — the entire point of this log
+    String        rawCam;    // exactly what arrived, before name resolution
+    int           camId;     // resolved id, or -1 if nothing matched
+};
+TriggerLogEntry g_triggerLog[TRIGGER_LOG_LEN];
+// Counts every hit ever, not just the ones still in the ring, so /triggers can
+// report how many scrolled off before anyone looked.
+unsigned long g_triggerLogCount = 0;
+
 const char* stateName() {
     switch(appState) {
         case S_SCREENSAVER: return "screensaver";
         case S_IMAGE:       return "image";
         default:            return "error";
     }
+}
+
+// Camera names arrive from the network and land in a JSON response, and a
+// caller we did not expect can put anything at all in cam=. Escape it.
+String jsonEscape(const String &in) {
+    String out;
+    for (size_t i = 0; i < in.length(); i++) {
+        char c = in[i];
+        if (c == '"' || c == '\\') { out += '\\'; out += c; }
+        else if (c < 0x20)           { out += ' '; }
+        else                          { out += c; }
+    }
+    return out;
+}
+
+// /motion and /trigger have always done the same thing — queue a snapshot for
+// one camera — and differed only in name, so a webhook URL in an Action Rule
+// reads sensibly. One body, two routes, one place that records the caller.
+void handleTriggerRequest(const char *path) {
+    String client = webServer.client().remoteIP().toString();
+    String camStr = webServer.arg("cam");
+
+    TriggerLogEntry &e = g_triggerLog[g_triggerLogCount % TRIGGER_LOG_LEN];
+    e.uptimeMs = millis();
+    e.wallTime = time(nullptr);
+    e.path     = path;
+    e.client   = client;
+    e.rawCam   = camStr;
+    e.camId    = -1;
+
+    if (camStr.isEmpty()) {
+        g_triggerLogCount++;
+        Serial.printf("[HIT] %s from %s — no cam arg\n", path, client.c_str());
+        webServer.send(400, "text/plain", "missing cam");
+        return;
+    }
+
+    int camId = parseCamParam(camStr);
+    // A name lookup can miss because the list has never been fetched, or
+    // because a stale cached name no longer matches — refresh once and
+    // retry before giving up either way. Numeric ids never hit this path.
+    if (camId < 0) { ssListCameras(); camId = parseCamParam(camStr); }
+
+    e.camId = camId;
+    g_triggerLogCount++;
+    Serial.printf("[HIT] %s from %s cam=\"%s\" -> id %d\n",
+                  path, client.c_str(), camStr.c_str(), camId);
+
+    if (camId < 0) {
+        webServer.send(400, "text/plain", "unknown cam");
+        return;
+    }
+    webServer.send(200, "text/plain", "OK");
+    pendingCamId  = camId;
+    pendingMotion = true;
 }
 
 void setupWebServer() {
@@ -1260,36 +1337,31 @@ void setupWebServer() {
         else
             webServer.send(404, "text/plain", "no snapshot yet");
     });
-    webServer.on("/trigger", HTTP_GET, [](){
-        String camStr = webServer.arg("cam");
-        if (camStr.isEmpty()) { webServer.send(400, "text/plain", "missing cam"); return; }
-        int camId = parseCamParam(camStr);
-        // A name lookup can miss because the list has never been fetched, or
-        // because a stale cached name no longer matches — refresh once and
-        // retry before giving up either way. Numeric ids never hit this path.
-        if (camId < 0) { ssListCameras(); camId = parseCamParam(camStr); }
-        if (camId < 0) {
-            Serial.printf("[TRIGGER] unknown cam, raw value: \"%s\"\n", camStr.c_str());
-            webServer.send(400, "text/plain", "unknown cam");
-            return;
+    webServer.on("/trigger", HTTP_GET, [](){ handleTriggerRequest("/trigger"); });
+    webServer.on("/motion", HTTP_GET, [](){ handleTriggerRequest("/motion"); });
+    webServer.on("/triggers", HTTP_GET, [](){
+        // Oldest first. "total" counts every hit since boot, so comparing it
+        // against the number of entries returned shows what scrolled off.
+        // wallTime is 0 for anything logged before NTP set the clock; uptimeMs
+        // is always meaningful, and is what to diff against "now" to see how
+        // long ago a hit landed.
+        unsigned long have  = g_triggerLogCount < TRIGGER_LOG_LEN ? g_triggerLogCount : TRIGGER_LOG_LEN;
+        unsigned long start = g_triggerLogCount - have;
+        String json = "{\"total\":" + String(g_triggerLogCount)
+                    + ",\"nowMs\":" + String(millis())
+                    + ",\"hits\":[";
+        for (unsigned long i = 0; i < have; i++) {
+            const TriggerLogEntry &e = g_triggerLog[(start + i) % TRIGGER_LOG_LEN];
+            if (i) json += ",";
+            json += "{\"uptimeMs\":" + String(e.uptimeMs)
+                  + ",\"wallTime\":" + String((long)e.wallTime)
+                  + ",\"path\":\"" + String(e.path) + "\""
+                  + ",\"client\":\"" + e.client + "\""
+                  + ",\"cam\":\"" + jsonEscape(e.rawCam) + "\""
+                  + ",\"camId\":" + String(e.camId) + "}";
         }
-        webServer.send(200, "text/plain", "OK");
-        pendingCamId  = camId;
-        pendingMotion = true;
-    });
-    webServer.on("/motion", HTTP_GET, [](){
-        String camStr = webServer.arg("cam");
-        if (camStr.isEmpty()) { webServer.send(400, "text/plain", "missing cam"); return; }
-        int camId = parseCamParam(camStr);
-        if (camId < 0) { ssListCameras(); camId = parseCamParam(camStr); }
-        if (camId < 0) {
-            Serial.printf("[MOTION] unknown cam, raw value: \"%s\"\n", camStr.c_str());
-            webServer.send(400, "text/plain", "unknown cam");
-            return;
-        }
-        webServer.send(200, "text/plain", "OK");
-        pendingCamId  = camId;
-        pendingMotion = true;
+        json += "]}";
+        webServer.send(200, "application/json", json);
     });
     webServer.on("/reboot", HTTP_GET, [](){
         webServer.send(200, "text/plain", "Rebooting...");
