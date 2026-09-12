@@ -1071,6 +1071,7 @@ const char* PAGE_HTML = R"rawhtml(
 <!DOCTYPE html>
 <html>
 <head>
+<meta charset="utf-8">
 <title>SenseCAP Camera Viewer</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
@@ -1164,6 +1165,7 @@ String settingsPageHtml(const String &msg = "") {
 <!DOCTYPE html>
 <html>
 <head>
+<meta charset="utf-8">
 <title>Settings</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
