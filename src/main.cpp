@@ -139,12 +139,22 @@ bool   g_showDateTime = true;
 bool   g_use24Hour    = true;
 String g_dateFormat   = "ymd";  // one of "ymd", "mdy", "dmy"
 
+// How long to wait after a /motion webhook before asking the NAS for the
+// snapshot. Surveillance Station's GetSnapshot routinely hands back a frame
+// from just before the detection (the vehicle not yet in view), so fetching
+// the instant the webhook lands shows an empty scene. Waiting a moment lets
+// the subject get into frame. Manual /trigger requests are never delayed.
+#define DEFAULT_SNAP_DELAY_MS 1000UL
+#define MAX_SNAP_DELAY_MS     10000UL
+unsigned long g_snapDelayMs = DEFAULT_SNAP_DELAY_MS;
+
 void loadDisplayConfig() {
     g_configPrefs.begin("dispcfg", true);
     g_showCamName  = g_configPrefs.getBool("showCam", true);
     g_showDateTime = g_configPrefs.getBool("showTime", true);
     g_use24Hour    = g_configPrefs.getBool("use24h", true);
     g_dateFormat   = g_configPrefs.getString("dateFmt", "ymd");
+    g_snapDelayMs  = g_configPrefs.getULong("snapDelay", DEFAULT_SNAP_DELAY_MS);
     g_configPrefs.end();
 }
 
@@ -154,6 +164,7 @@ void saveDisplayConfig() {
     g_configPrefs.putBool("showTime", g_showDateTime);
     g_configPrefs.putBool("use24h", g_use24Hour);
     g_configPrefs.putString("dateFmt", g_dateFormat);
+    g_configPrefs.putULong("snapDelay", g_snapDelayMs);
     g_configPrefs.end();
 }
 
@@ -1214,6 +1225,10 @@ button{margin-top:18px;padding:10px 16px;background:#222;color:#fff;border:none;
     html += "<option value=\"dmy\"" + String(g_dateFormat == "dmy" ? " selected" : "") + ">DD-MM-YYYY</option>";
     html += "</select></label>";
 
+    html += "<h2>Motion Snapshot</h2>";
+    html += "<label>Delay before snapshot (seconds, 0&ndash;10)<input type=\"number\" name=\"snapDelay\" min=\"0\" max=\"10\" step=\"0.1\" value=\""
+          + String(g_snapDelayMs / 1000.0f, 1) + "\"></label>";
+
     html += "<button type=\"submit\">Save</button></form>";
     html += "<p><a href=\"/\">Back</a></p></body></html>";
     return html;
@@ -1224,6 +1239,8 @@ State         appState     = S_SCREENSAVER;
 unsigned long lastActivity = 0;
 volatile bool pendingMotion = false;
 volatile int  pendingCamId  = 0;
+unsigned long pendingAtMs   = 0;  // when the pending request was queued
+unsigned long pendingWaitMs = 0;  // how long loop() holds it before fetching
 bool          processing    = false;
 unsigned long debounceMs    = DEBOUNCE_MS;
 unsigned long saverMs       = SCREENSAVER_TIMEOUT_MS;
@@ -1309,6 +1326,12 @@ void handleTriggerRequest(const char *path) {
         return;
     }
     webServer.send(200, "text/plain", "OK");
+    // A repeat for the camera already waiting keeps its original timer, so a
+    // rule firing every few seconds can't keep pushing the fetch back.
+    if (!pendingMotion || pendingCamId != camId) {
+        pendingAtMs   = millis();
+        pendingWaitMs = strcmp(path, "/motion") == 0 ? g_snapDelayMs : 0;
+    }
     pendingCamId  = camId;
     pendingMotion = true;
 }
@@ -1408,6 +1431,11 @@ void setupWebServer() {
         g_use24Hour    = webServer.arg("clockFmt") != "12";
         String dateFmt = webServer.arg("dateFmt");
         if (dateFmt == "mdy" || dateFmt == "dmy" || dateFmt == "ymd") g_dateFormat = dateFmt;
+        if (webServer.hasArg("snapDelay")) {
+            float secs = webServer.arg("snapDelay").toFloat();
+            if (secs < 0) secs = 0;
+            g_snapDelayMs = min((unsigned long)(secs * 1000.0f + 0.5f), MAX_SNAP_DELAY_MS);
+        }
         saveDisplayConfig();
 
         webServer.send(200, "text/html", settingsPageHtml("Saved. New settings will be used on the next fetch."));
@@ -1651,7 +1679,7 @@ void setup() {
 void loop() {
     webServer.handleClient();
 
-    if (pendingMotion && !processing) {
+    if (pendingMotion && !processing && millis() - pendingAtMs >= pendingWaitMs) {
         int camId = pendingCamId;
         pendingMotion = false;
 
