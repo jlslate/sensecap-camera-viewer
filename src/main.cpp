@@ -838,10 +838,21 @@ size_t ssGetSnapshot(int combinedCamId) {
         // cameraId, an older calling convention that returns an image but
         // silently ignores profileType, which is why the earlier attempt had
         // no effect.
+        //
+        // profileType MUST stay 0 (High quality). Profiles 1 and 2 map to the
+        // camera's second stream, which Surveillance Station only pulls while
+        // something is actively watching live view. Asking for those hands back
+        // whatever frame the last live-view session left cached — hours stale,
+        // byte-for-byte identical across fetches (measured 2026-09-15: 8 of 9
+        // cameras returned an unchanged image 20s apart on profile 1, while
+        // profile 0 changed every time). The recording stream behind profile 0
+        // is always running, so it is the only one that gives a current frame.
+        // Cost is a bigger JPEG (~500KB vs ~150KB); MAX_JPEG_BYTES and the
+        // downscale-to-fit path already handle up to ~956KB.
         String url = nasApiUrl(site)
             + "entry.cgi?api=SYNO.SurveillanceStation.Camera&version=9"
             + "&method=GetSnapshot&id=" + String(camId)
-            + "&profileType=1"
+            + "&profileType=0"
             + "&_sid=" + sid;
         unsigned long tBegin = millis();
         HTTPClient http;
