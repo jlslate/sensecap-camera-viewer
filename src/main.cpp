@@ -27,15 +27,16 @@
 #define DEFAULT_DSM_PASSWORD ""
 #define SCREENSAVER_TIMEOUT_MS  30000UL
 #define DEBOUNCE_MS             20000UL
-#define MAX_JPEG_BYTES (1536 * 1024)  // was 512KB — too small for one high-res camera at
+#define MAX_JPEG_BYTES (3 * 1024 * 1024)  // was 512KB — too small for one high-res camera at
     // 2880x1620, which sends ~956KB JPEGs. The old cap silently truncated the read
     // (readBytes stops exactly at the cap with no error), producing a valid-looking partial
     // JPEG that decoded fine for its first rows then went to garbage once the entropy-coded
-    // data ran out — confirmed via a missing EOI marker in the [SS] diagnostic log. Was bumped
-    // to 2MB after that fix; trimmed back to 1.5MB (still ~600KB/64% of margin above the
-    // observed 956KB worst case) to reclaim PSRAM for a deeper history ring (HISTORY_SLOTS).
-    // snapBuf shares this cap (it only ever holds a copy of what jpegBuf received), so this
-    // trim reclaims from both buffers at once.
+    // data ran out — confirmed via a missing EOI marker in the [SS] diagnostic log. Bumped
+    // to 2MB, then trimmed to 1.5MB to make room for a deeper history ring (HISTORY_SLOTS).
+    // Now 3MB: a 4K (3840x2160) camera on the second NAS sends ~1.76MB on profileType=0
+    // (measured 2026-11-22), which the 1.5MB cap truncated. The PSRAM for this came from
+    // dropping snapBuf, a second MAX_JPEG_BYTES buffer that only held a copy of jpegBuf for
+    // /snapshot — so free PSRAM after setup is unchanged (~490KB).
 
 // Set to 1 to boot straight into a solid-fill RGB lane test instead of
 // normal operation. Confirms the pin-order fix below before trusting real
@@ -401,7 +402,10 @@ static inline uint16_t remap_pixel(uint16_t p) {
 
 JPEGDEC   jpeg;
 uint8_t  *jpegBuf    = nullptr;
-uint8_t  *snapBuf    = nullptr;
+// /snapshot serves straight out of jpegBuf. That's safe without a separate
+// copy because the web server and the fetch both run on loop() and never
+// overlap; snapLen is zeroed when a fetch starts so a failed or partial read
+// is never served as the last good image.
 size_t    snapLen    = 0;
 int       snapCam    = 0;
 time_t    snapTime   = 0;  // wall-clock time the buffered snapshot was fetched,
@@ -416,8 +420,7 @@ int       decodedH   = 0;
 // screen), so browsing backward needs no network fetch or JPEG re-decode —
 // just a memcpy + presentBuffer(). Sized at 6 slots (see MAX_JPEG_BYTES /
 // MAX_DECODE_BYTES comments above for where the PSRAM to fit this came
-// from) — snapBuf above stays sized off MAX_JPEG_BYTES regardless, since it
-// independently backs the /snapshot HTTP endpoint. Bumped from 5 to 6:
+// from). Bumped from 5 to 6:
 // at 7,451,364 bytes of free PSRAM measured just before these allocations
 // (see [BOOT] spiram_cap log line in setup()), 6 slots leaves ~490KB of
 // PSRAM headroom vs. ~30KB at the hard ceiling of 7 slots — kept back from
@@ -888,8 +891,8 @@ size_t ssGetSnapshot(int combinedCamId) {
         // cameras returned an unchanged image 20s apart on profile 1, while
         // profile 0 changed every time). The recording stream behind profile 0
         // is always running, so it is the only one that gives a current frame.
-        // Cost is a bigger JPEG (~500KB vs ~150KB); MAX_JPEG_BYTES and the
-        // downscale-to-fit path already handle up to ~956KB.
+        // Cost is a bigger JPEG (~500KB-1MB at 2880x1620, ~1.8MB at 4K);
+        // MAX_JPEG_BYTES is sized for that.
         String url = nasApiUrl(site)
             + "entry.cgi?api=SYNO.SurveillanceStation.Camera&version=9"
             + "&method=GetSnapshot&id=" + String(camId)
@@ -908,6 +911,15 @@ size_t ssGetSnapshot(int combinedCamId) {
             return 0;
         }
         int contentLen = http.getSize();  // -1 if server didn't send Content-Length
+        if (contentLen > 0 && (size_t)contentLen > MAX_JPEG_BYTES) {
+            // Reading only the first MAX_JPEG_BYTES would give a truncated
+            // JPEG that still decodes, with garbage below the cut. Fail
+            // cleanly instead; retrying won't make the image smaller.
+            http.end();
+            Serial.printf("[SS] site%d cam%d snapshot too large: %d bytes > MAX_JPEG_BYTES %u\n",
+                site, camId, contentLen, (unsigned)MAX_JPEG_BYTES);
+            return 0;
+        }
         WiFiClient *stream = http.getStreamPtr();
         stream->setTimeout(8000);
         // readBytes(buf, len) doesn't stop just because the response ended —
@@ -1417,7 +1429,7 @@ void setupWebServer() {
     });
     webServer.on("/snapshot", HTTP_GET, [](){
         if (snapLen > 0)
-            webServer.send_P(200, "image/jpeg", (const char*)snapBuf, snapLen);
+            webServer.send_P(200, "image/jpeg", (const char*)jpegBuf, snapLen);
         else
             webServer.send(404, "text/plain", "no snapshot yet");
     });
@@ -1683,9 +1695,6 @@ void setup() {
     jpegBuf = (uint8_t *)heap_caps_malloc(MAX_JPEG_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!jpegBuf) jpegBuf = (uint8_t *)malloc(MAX_JPEG_BYTES);  // fallback to heap
     Serial.printf("[BOOT] jpegBuf: %s @ %p\n", jpegBuf ? "OK" : "FAIL", jpegBuf);
-    snapBuf = (uint8_t *)heap_caps_malloc(MAX_JPEG_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!snapBuf) snapBuf = (uint8_t *)malloc(MAX_JPEG_BYTES);
-    Serial.printf("[BOOT] snapBuf: %s @ %p\n", snapBuf ? "OK" : "FAIL", snapBuf);
     decodeBuf = (uint16_t *)heap_caps_malloc(MAX_DECODE_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     Serial.printf("[BOOT] decodeBuf: %s @ %p\n", decodeBuf ? "OK" : "FAIL", decodeBuf);
     bool historyOk = true;
@@ -1694,7 +1703,7 @@ void setup() {
         Serial.printf("[BOOT] historyBuf[%d]: %s @ %p\n", i, g_historyBuf[i] ? "OK" : "FAIL", g_historyBuf[i]);
         if (!g_historyBuf[i]) historyOk = false;
     }
-    if (!jpegBuf || !snapBuf || !decodeBuf || !historyOk) {
+    if (!jpegBuf || !decodeBuf || !historyOk) {
         gfx->fillScreen(COL_BLACK);
         gfx->setTextColor(COL_GREEN);
         gfx->setTextSize(2);
@@ -1762,11 +1771,11 @@ void loop() {
 
         exitScreensaver();
 
+        snapLen = 0;  // jpegBuf is about to be overwritten
         unsigned long tFetchStart = millis();
         size_t len = ssGetSnapshot(camId);
         unsigned long tFetchMs = millis() - tFetchStart;
         if (len > 0) {
-            memcpy(snapBuf, jpegBuf, len);
             snapLen = len;
             snapCam = camId;
             snapTime = time(nullptr);
@@ -1778,6 +1787,11 @@ void loop() {
             Serial.printf("[HEAP] free=%u minFree=%u freePsram=%u uptime=%lus\n",
                 ESP.getFreeHeap(), ESP.getMinFreeHeap(),
                 heap_caps_get_free_size(MALLOC_CAP_SPIRAM), millis() / 1000);
+            // Restart the screensaver clock from when the image actually
+            // appeared. A 4K camera over the remote link can take ~30s to
+            // fetch + decode, which used up the whole screensaver timeout
+            // and blanked the screen the instant the image was drawn.
+            lastActivity = millis();
             appState = S_IMAGE;
         } else {
             drawError("Snapshot failed cam" + String(camId));
