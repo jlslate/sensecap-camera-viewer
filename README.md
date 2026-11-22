@@ -10,6 +10,7 @@ Built with [PlatformIO](https://platformio.org/) + Arduino framework.
 - Auto-discovers every camera configured on the NAS — no need to hardcode camera IDs
 - Optional second NAS/Surveillance Station instance (e.g. a remote site reached over Tailscale), with cameras routed to the right NAS by name prefix
 - On-screen overlay: camera name and date/time, independently toggleable, with 12/24-hour and Y-M-D/M-D-Y/D-M-Y format options
+- Selectable time zone (US zones, UTC, UK/Europe, Australia Eastern) with automatic daylight-saving changes; defaults to US Pacific
 - On-device photo history (6-frame ring buffer) with left/right touchscreen arrows to browse recent captures, instant redisplay with no re-fetch or re-decode
 - Adjustable delay (default 1s) between a motion webhook and the snapshot fetch, since Surveillance Station's snapshot often shows the scene from just before the detection
 - Web UI for live viewing, NAS/display settings, and camera list
@@ -33,6 +34,7 @@ pio device monitor --port <port>           # serial console
 
 1. On first boot (or if saved WiFi can't be reached), the device opens a `SenseCAP-Setup` WiFi access point with a captive portal. Connect to it and fill in your WiFi credentials plus the NAS host/port/username/password.
 2. Once connected, open `http://<device-ip>/` for the live viewer, or `http://<device-ip>/settings` for NAS connection and display overlay settings.
+3. On `/settings`, pick your **Time zone** under Display Overlay. The device gets UTC from NTP and converts it locally, so the on-screen clock is only right once the zone matches where the device is. It defaults to US Pacific, takes effect as soon as you save, and follows daylight saving on its own.
 
 ## Setting up motion triggers in Surveillance Station
 
@@ -65,7 +67,7 @@ Bare numeric `cam=<id>` values (old-style rules) always resolve against the firs
 | `/cameras` | GET | JSON camera id/name list (`?refresh=1` to force a re-fetch from the NAS) |
 | `/snapshot` | GET | Last fetched JPEG (raw bytes) |
 | `/trigger`, `/motion` | GET | `?cam=<id-or-name>` — fetch and display a snapshot |
-| `/settings` | GET/POST | NAS connection + display overlay settings |
+| `/settings` | GET/POST | NAS connection + display overlay settings (incl. time zone) |
 | `/reconfigure` | GET | Clears WiFi + NAS settings and reboots into setup mode |
 
 ## Known hardware quirks
