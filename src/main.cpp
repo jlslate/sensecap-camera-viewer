@@ -148,6 +148,45 @@ String g_dateFormat   = "ymd";  // one of "ymd", "mdy", "dmy"
 #define MAX_SNAP_DELAY_MS     10000UL
 unsigned long g_snapDelayMs = DEFAULT_SNAP_DELAY_MS;
 
+// Timezone for the on-screen clock. NTP only ever hands back UTC; the POSIX
+// TZ rule here does the local conversion, DST switch included. NVS stores the
+// short key, not the rule, so a rule can be corrected in a later build
+// without users having to re-pick their zone.
+struct TimeZoneOption { const char* key; const char* label; const char* posix; };
+const TimeZoneOption TIME_ZONES[] = {
+    { "hawaii",   "US Hawaii",            "HST10" },
+    { "alaska",   "US Alaska",            "AKST9AKDT,M3.2.0,M11.1.0" },
+    { "pacific",  "US Pacific",           "PST8PDT,M3.2.0,M11.1.0" },
+    { "arizona",  "US Arizona (no DST)",  "MST7" },
+    { "mountain", "US Mountain",          "MST7MDT,M3.2.0,M11.1.0" },
+    { "central",  "US Central",           "CST6CDT,M3.2.0,M11.1.0" },
+    { "eastern",  "US Eastern",           "EST5EDT,M3.2.0,M11.1.0" },
+    { "atlantic", "Atlantic (Canada)",    "AST4ADT,M3.2.0,M11.1.0" },
+    { "utc",      "UTC",                  "UTC0" },
+    { "uk",       "UK / Ireland",         "GMT0BST,M3.5.0/1,M10.5.0" },
+    { "cet",      "Central Europe",       "CET-1CEST,M3.5.0,M10.5.0/3" },
+    { "eet",      "Eastern Europe",       "EET-2EEST,M3.5.0/3,M10.5.0/4" },
+    { "sydney",   "Australia Eastern",    "AEST-10AEDT,M10.1.0,M4.1.0/3" },
+};
+#define DEFAULT_TZ_KEY "pacific"
+String g_tzKey = DEFAULT_TZ_KEY;
+
+const TimeZoneOption* findTimeZone(const String& key) {
+    for (const auto& tz : TIME_ZONES) if (key == tz.key) return &tz;
+    return nullptr;
+}
+
+const char* tzPosix() {
+    const TimeZoneOption* tz = findTimeZone(g_tzKey);
+    return tz ? tz->posix : findTimeZone(DEFAULT_TZ_KEY)->posix;
+}
+
+// Takes effect for the next localtime_r() call; no NTP restart needed.
+void applyTimeZone() {
+    setenv("TZ", tzPosix(), 1);
+    tzset();
+}
+
 void loadDisplayConfig() {
     g_configPrefs.begin("dispcfg", true);
     g_showCamName  = g_configPrefs.getBool("showCam", true);
@@ -155,6 +194,7 @@ void loadDisplayConfig() {
     g_use24Hour    = g_configPrefs.getBool("use24h", true);
     g_dateFormat   = g_configPrefs.getString("dateFmt", "ymd");
     g_snapDelayMs  = g_configPrefs.getULong("snapDelay", DEFAULT_SNAP_DELAY_MS);
+    g_tzKey        = g_configPrefs.getString("tz", DEFAULT_TZ_KEY);
     g_configPrefs.end();
 }
 
@@ -165,6 +205,7 @@ void saveDisplayConfig() {
     g_configPrefs.putBool("use24h", g_use24Hour);
     g_configPrefs.putString("dateFmt", g_dateFormat);
     g_configPrefs.putULong("snapDelay", g_snapDelayMs);
+    g_configPrefs.putString("tz", g_tzKey);
     g_configPrefs.end();
 }
 
@@ -1236,6 +1277,13 @@ button{margin-top:18px;padding:10px 16px;background:#222;color:#fff;border:none;
     html += "<option value=\"dmy\"" + String(g_dateFormat == "dmy" ? " selected" : "") + ">DD-MM-YYYY</option>";
     html += "</select></label>";
 
+    html += "<label>Time zone<select name=\"tz\">";
+    for (const auto& tz : TIME_ZONES) {
+        html += "<option value=\"" + String(tz.key) + "\"" + String(g_tzKey == tz.key ? " selected" : "")
+              + ">" + tz.label + "</option>";
+    }
+    html += "</select></label>";
+
     html += "<h2>Motion Snapshot</h2>";
     html += "<label>Delay before snapshot (seconds, 0&ndash;10)<input type=\"number\" name=\"snapDelay\" min=\"0\" max=\"10\" step=\"0.1\" value=\""
           + String(g_snapDelayMs / 1000.0f, 1) + "\"></label>";
@@ -1442,6 +1490,11 @@ void setupWebServer() {
         g_use24Hour    = webServer.arg("clockFmt") != "12";
         String dateFmt = webServer.arg("dateFmt");
         if (dateFmt == "mdy" || dateFmt == "dmy" || dateFmt == "ymd") g_dateFormat = dateFmt;
+        String tzKey = webServer.arg("tz");
+        if (findTimeZone(tzKey)) {
+            g_tzKey = tzKey;
+            applyTimeZone();
+        }
         if (webServer.hasArg("snapDelay")) {
             float secs = webServer.arg("snapDelay").toFloat();
             if (secs < 0) secs = 0;
@@ -1617,9 +1670,8 @@ void setup() {
     delay(4000);
 
     // POSIX TZ rule rather than a fixed offset, so the DST switch happens on
-    // its own: US Pacific, DST from the 2nd Sunday of March to the 1st Sunday
-    // of November.
-    configTzTime("PST8PDT,M3.2.0,M11.1.0", "pool.ntp.org", "time.nist.gov");
+    // its own. The zone is the one picked on the Settings page.
+    configTzTime(tzPosix(), "pool.ntp.org", "time.nist.gov");
     Serial.println("[BOOT] NTP started (background)");
 
     Serial.printf("[BOOT] psramFound=%d psramSize=%u freePs=%u\n",
