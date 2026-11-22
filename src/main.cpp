@@ -1616,7 +1616,10 @@ void setup() {
     presentG_fb();
     delay(4000);
 
-    configTime(-7 * 3600, 0, "pool.ntp.org", "time.nist.gov");
+    // POSIX TZ rule rather than a fixed offset, so the DST switch happens on
+    // its own: US Pacific, DST from the 2nd Sunday of March to the 1st Sunday
+    // of November.
+    configTzTime("PST8PDT,M3.2.0,M11.1.0", "pool.ntp.org", "time.nist.gov");
     Serial.println("[BOOT] NTP started (background)");
 
     Serial.printf("[BOOT] psramFound=%d psramSize=%u freePs=%u\n",
