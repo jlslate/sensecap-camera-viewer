@@ -1155,13 +1155,25 @@ body{font-family:sans-serif;max-width:600px;margin:20px auto;padding:0 10px}
 button{padding:12px 8px;background:#222;color:#fff;border:none;border-radius:6px;cursor:pointer;font-size:.95em;width:100%}
 button:active{background:#444}
 .status{background:#f0f0f0;padding:8px;border-radius:4px;margin:10px 0;font-size:.9em}
+.status details{margin-top:6px}
+.status summary{cursor:pointer;color:#555}
+.status dl{display:grid;grid-template-columns:auto 1fr;gap:3px 12px;margin:6px 0 0}
+.status dt{color:#666}
+.status dd{margin:0}
 #img{display:none;max-width:100%;border-radius:6px;margin-top:12px}
 .links{text-align:center}
 </style>
 </head>
 <body>
 <h1>Cameras</h1>
-<div class="status" id="status">Loading...</div>
+<div class="status"><div id="status">Loading...</div>
+<details id="details"><summary>Device status</summary><dl>
+<dt>Uptime</dt><dd id="s-uptime">&ndash;</dd>
+<dt>WiFi network</dt><dd id="s-ssid">&ndash;</dd>
+<dt>IP address</dt><dd id="s-ip">&ndash;</dd>
+<dt>Signal</dt><dd id="s-rssi">&ndash;</dd>
+<dt>WiFi drops</dt><dd id="s-drops">&ndash;</dd>
+</dl></details></div>
 <div class="grid" id="grid"></div>
 <img id="img" alt="snapshot">
 <p class="links"><a href="/settings">Settings</a> &nbsp;|&nbsp; <a href="#" onclick="loadCameras();return false;">Refresh Camera List</a> &nbsp;|&nbsp; <a href="#" onclick="reconfigure();return false;">Reset Device</a></p>
@@ -1192,10 +1204,31 @@ function loadCameras(force){
     });
   });
 }
-function updateStatus(){fetch('/status').then(r=>r.json()).then(d=>{
+// wifi_err_reason_t codes the device reports as wifiLastReason; anything
+// not listed is shown as its number.
+var WIFI_REASONS={2:'auth expired',3:'deauthenticated by router',4:'association expired',
+  8:'disassociated',15:'handshake timeout',200:'router stopped responding',
+  201:'network not found',202:'authentication failed',203:'association failed',
+  204:'handshake timeout',205:'connection failed'};
+function fmtUptime(s){
+  var d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);
+  return d?d+'d '+h+'h '+m+'m':h?h+'h '+m+'m':m?m+'m '+(s%60)+'s':s+'s';
+}
+function fmtRssi(r){
+  var q=r>=-60?'strong':r>=-70?'good':r>=-80?'fair':'weak';
+  return r+' dBm ('+q+')';
+}
+function setText(id,t){document.getElementById(id).textContent=t;}
+function renderStatus(d){
   var name=camNames[d.lastCam]||('Cam '+d.lastCam);
-  document.getElementById('status').innerText='State: '+d.state+(d.lastCam?(' | Last: '+name):'');
-});}
+  setText('status','State: '+d.state+(d.lastCam?' | Last: '+name:''));
+  setText('s-uptime',fmtUptime(d.uptimeS));
+  setText('s-ssid',d.ssid||'\u2013');
+  setText('s-ip',d.ip||'\u2013');
+  setText('s-rssi',fmtRssi(d.rssi));
+  setText('s-drops',d.wifiDrops?d.wifiDrops+' (last: '+(WIFI_REASONS[d.wifiLastReason]||'reason '+d.wifiLastReason)+')':'none since boot');
+}
+function updateStatus(){fetch('/status').then(r=>r.json()).then(renderStatus);}
 function snap(cam,name){
   document.getElementById('status').innerText='Fetching '+name+'...';
   fetch('/trigger?cam='+cam).then(function(){
@@ -1215,8 +1248,7 @@ function snap(cam,name){
           var img=document.getElementById('img');
           img.onload=function(){img.style.display='block';};
           img.src='/snapshot?t='+Date.now();
-          var name2=camNames[d.lastCam]||('Cam '+d.lastCam);
-          document.getElementById('status').innerText='State: '+d.state+(d.lastCam?' | Last: '+name2:'');
+          renderStatus(d);
         }
       });
     },500);
@@ -1463,11 +1495,16 @@ void setupWebServer() {
         // the latter, a poll landing in that narrow gap would see processing
         // still false and wrongly conclude the request that was just submitted
         // had already finished.
+        String ssid = WiFi.SSID();
+        ssid.replace("\\", "\\\\");
+        ssid.replace("\"", "\\\"");
         String json = "{\"state\":\"" + String(stateName()) + "\""
             + ",\"lastCam\":" + String(lastCamId)
             + ",\"busy\":" + (processing || pendingMotion ? "true" : "false")
             + ",\"uptimeS\":" + String(millis() / 1000)
             + ",\"rssi\":" + String(WiFi.RSSI())
+            + ",\"ip\":\"" + WiFi.localIP().toString() + "\""
+            + ",\"ssid\":\"" + ssid + "\""
             + ",\"wifiDrops\":" + String((unsigned)g_wifiDrops)
             + ",\"wifiLastReason\":" + String((int)g_wifiLastReason)
             + "}";

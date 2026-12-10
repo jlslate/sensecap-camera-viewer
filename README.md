@@ -63,12 +63,31 @@ Bare numeric `cam=<id>` values (old-style rules) always resolve against the firs
 | Endpoint | Method | Purpose |
 |---|---|---|
 | `/` | GET | Live viewer page |
-| `/status` | GET | JSON: current state + last camera shown |
+| `/status` | GET | JSON: current state, last camera shown, and device health (see below) |
 | `/cameras` | GET | JSON camera id/name list (`?refresh=1` to force a re-fetch from the NAS) |
 | `/snapshot` | GET | Last fetched JPEG (raw bytes) |
 | `/trigger`, `/motion` | GET | `?cam=<id-or-name>` — fetch and display a snapshot |
 | `/settings` | GET/POST | NAS connection + display overlay settings (incl. time zone) |
 | `/reconfigure` | GET | Clears WiFi + NAS settings and reboots into setup mode |
+
+### `/status` fields
+
+| Field | Meaning |
+|---|---|
+| `state` | `image`, `screensaver` or `error` |
+| `lastCam` | Combined id of the last camera fetched (`0` if none since boot) |
+| `busy` | `true` while a snapshot is queued or being fetched |
+| `uptimeS` | Seconds since boot |
+| `rssi` | WiFi signal strength in dBm (−60 or higher is strong, below −80 is weak) |
+| `ip`, `ssid` | Current IP address and WiFi network |
+| `wifiDrops` | WiFi disconnects since boot |
+| `wifiLastReason` | ESP-IDF `wifi_err_reason_t` code of the latest disconnect (e.g. `200` beacon timeout, `201` network not found) |
+
+The main page shows these under **Device status**, below the State line.
+
+## WiFi recovery
+
+If the WiFi link drops after boot, the device retries with its saved credentials every 30 seconds until it reconnects. It does not reboot for this, because a boot that can't reach the saved network opens the setup portal instead. A non-zero `wifiDrops` on a device that's still answering means it recovered on its own.
 
 ## Known hardware quirks
 
