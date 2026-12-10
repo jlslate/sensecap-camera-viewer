@@ -1314,6 +1314,52 @@ unsigned long pendingAtMs   = 0;  // when the pending request was queued
 unsigned long pendingWaitMs = 0;  // how long loop() holds it before fetching
 bool          processing    = false;
 unsigned long debounceMs    = DEBOUNCE_MS;
+
+// WiFi watchdog. Nothing used to look at the link after setup(): when the AP
+// dropped the device (router restart, outage), the core's own auto-reconnect
+// eventually gave up and the device sat offline for days — still drawing,
+// still waking on touch, but never getting another webhook. loop() now
+// re-issues WiFi.begin() with the saved credentials while the link is down.
+// It deliberately never reboots: a boot that can't reach the saved network
+// opens the setup portal, which would park the device there for good if the
+// router was still down at that moment.
+#define WIFI_CHECK_MS  10000UL
+#define WIFI_RETRY_MS  30000UL
+volatile uint32_t g_wifiDrops      = 0;   // STA disconnects since boot
+volatile int      g_wifiLastReason = 0;   // wifi_err_reason_t of the latest one
+unsigned long     g_wifiDownSinceMs = 0;  // 0 while connected
+
+void onWifiDisconnected(WiFiEvent_t, WiFiEventInfo_t info) {
+    g_wifiDrops++;
+    g_wifiLastReason = info.wifi_sta_disconnected.reason;
+}
+
+void wifiWatchdog() {
+    static unsigned long lastCheckMs = 0, lastRetryMs = 0;
+    if (millis() - lastCheckMs < WIFI_CHECK_MS) return;
+    lastCheckMs = millis();
+
+    if (WiFi.status() == WL_CONNECTED) {
+        if (g_wifiDownSinceMs) {
+            Serial.printf("[WIFI] reconnected after %lus, IP %s\n",
+                (millis() - g_wifiDownSinceMs) / 1000, WiFi.localIP().toString().c_str());
+            g_wifiDownSinceMs = 0;
+        }
+        return;
+    }
+    if (!g_wifiDownSinceMs) {
+        g_wifiDownSinceMs = millis();
+        lastRetryMs = 0;
+        Serial.printf("[WIFI] link down (reason %d, drops %u)\n",
+            g_wifiLastReason, (unsigned)g_wifiDrops);
+    }
+    if (!lastRetryMs || millis() - lastRetryMs >= WIFI_RETRY_MS) {
+        lastRetryMs = millis();
+        Serial.printf("[WIFI] retrying, down %lus\n", (millis() - g_wifiDownSinceMs) / 1000);
+        WiFi.disconnect();
+        WiFi.begin();  // saved credentials from the WiFiManager setup
+    }
+}
 unsigned long saverMs       = SCREENSAVER_TIMEOUT_MS;
 
 // Every image that reaches the screen via a NAS fetch begins as an inbound
@@ -1420,6 +1466,10 @@ void setupWebServer() {
         String json = "{\"state\":\"" + String(stateName()) + "\""
             + ",\"lastCam\":" + String(lastCamId)
             + ",\"busy\":" + (processing || pendingMotion ? "true" : "false")
+            + ",\"uptimeS\":" + String(millis() / 1000)
+            + ",\"rssi\":" + String(WiFi.RSSI())
+            + ",\"wifiDrops\":" + String((unsigned)g_wifiDrops)
+            + ",\"wifiLastReason\":" + String((int)g_wifiLastReason)
             + "}";
         webServer.send(200, "application/json", json);
     });
@@ -1533,6 +1583,8 @@ void setup() {
     // same shifting/splitting still occurred, ruling that out. Reverted to
     // normal power so WiFi range/reliability isn't needlessly degraded.
     WiFi.mode(WIFI_STA);
+    WiFi.setAutoReconnect(true);
+    WiFi.onEvent(onWifiDisconnected, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
 
 #if USE_TJPG_DECODER
     TJpgDec.setCallback(tjpgOutputCB);
@@ -1752,6 +1804,7 @@ void setup() {
 }
 
 void loop() {
+    wifiWatchdog();
     webServer.handleClient();
 
     if (pendingMotion && !processing && millis() - pendingAtMs >= pendingWaitMs) {
