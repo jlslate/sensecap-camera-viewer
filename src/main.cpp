@@ -1032,12 +1032,22 @@ bool ssListCameras() {
     return ok0 || ok1;
 }
 
+// Prints one line of gfx text horizontally centered with its top edge at y.
+// The built-in font is 6x8 pixels per character at text size 1.
+#define TEXT_SIZE 2
+#define TEXT_H    (8 * TEXT_SIZE)
+void printCentered(const String &msg, int y) {
+    int w = msg.length() * 6 * TEXT_SIZE;
+    gfx->setCursor(max(0, (SCREEN_W - w) / 2), y);
+    gfx->print(msg);
+}
+#define SCREEN_MID_Y ((SCREEN_H - TEXT_H) / 2)  // top of a single centered line
+
 void drawError(const String &msg) {
     gfx->fillScreen(COL_BLACK);
     gfx->setTextColor(COL_RED);
-    gfx->setTextSize(2);
-    gfx->setCursor(20, 220);
-    gfx->print(msg);
+    gfx->setTextSize(TEXT_SIZE);
+    printCentered(msg, SCREEN_MID_Y);
     presentG_fb();
 }
 
@@ -1528,28 +1538,30 @@ void handleTriggerRequest(const char *path) {
 // from tools/ota_password.py, which keeps it in the gitignored
 // ota_password.txt — see platformio.ini for the upload command.
 //
-// The screen can't show progress: flash writes stall the PSRAM reads the RGB
-// panel's DMA scans out from, so anything on screen during the write
-// scrambles across the display (seen on the first OTA). Instead the device
-// says what's about to happen, goes dark for the write, and lights up again
-// with the result.
+// The screen can't stay lit through the update: flash writes stall the PSRAM
+// reads the RGB panel's DMA scans out from, so anything on screen during a
+// write scrambles across the display (seen on the first OTA). It stays dark
+// while writing and lights up only in the gaps: ArduinoOTA calls onProgress
+// after Update.write() returns and before reading the next chunk, so no
+// flash write can happen while the callback holds the screen on.
 void drawOtaMessage(const String &msg) {
-    exitScreensaver();
     gfx->fillScreen(COL_BLACK);
     gfx->setTextColor(COL_GREEN);
-    gfx->setTextSize(2);
-    // Centered both ways: the built-in font is 6x8 per character at size 1.
-    int w = msg.length() * 6 * 2;
-    gfx->setCursor(max(0, (SCREEN_W - w) / 2), (SCREEN_H - 8 * 2) / 2);
-    gfx->print(msg);
-    presentG_fb();
+    gfx->setTextSize(TEXT_SIZE);
+    printCentered(msg, SCREEN_MID_Y);
+    presentG_fb();  // also re-syncs scanout, which a preceding write shifted
+    delay(100);     // let that re-sync land on a VSYNC before lighting up
+    exitScreensaver();
 }
+
+int g_otaLastStep = -1;  // last 10% step shown, reset per update
 
 void setupOta() {
     ArduinoOTA.setHostname("sensecap-viewer");
     ArduinoOTA.setPassword(OTA_PASSWORD);
     ArduinoOTA.onStart([]() {
         Serial.println("[OTA] start");
+        g_otaLastStep = 0;
         drawOtaMessage("Updating firmware...");
         delay(2000);  // long enough to read before the screen goes dark
         gfx->fillScreen(COL_BLACK);
@@ -1557,12 +1569,15 @@ void setupOta() {
         digitalWrite(LCD_BL, LOW);
     });
     ArduinoOTA.onProgress([](unsigned int done, unsigned int total) {
-        static int lastPct = -1;
-        int pct = total ? (int)(done * 100ULL / total) : 0;
-        if (pct / 10 != lastPct / 10) {  // log every 10%, not every packet
-            lastPct = pct;
-            Serial.printf("[OTA] %d%%\n", pct);
-        }
+        int step = total ? (int)(done * 10ULL / total) : 0;  // 0..10
+        if (step == g_otaLastStep || step >= 10) return;  // 100% is onEnd's message
+        g_otaLastStep = step;
+        Serial.printf("[OTA] %d%%\n", step * 10);
+        // Show the step between writes, then go dark again before returning
+        // to the next Update.write().
+        drawOtaMessage("Updating firmware... " + String(step * 10) + "%");
+        delay(700);
+        digitalWrite(LCD_BL, LOW);
     });
     ArduinoOTA.onEnd([]() {
         Serial.println("[OTA] done, rebooting");
@@ -1786,9 +1801,8 @@ void setup() {
 
     gfx->fillScreen(COL_BLACK);
     gfx->setTextColor(COL_GREEN);
-    gfx->setTextSize(2);
-    gfx->setCursor(80, 215);
-    gfx->print("Connecting to WiFi...");
+    gfx->setTextSize(TEXT_SIZE);
+    printCentered("Connecting to WiFi...", SCREEN_MID_Y);
     presentG_fb();
 
     // WiFiManager: tries the previously-connected network first (stored by
@@ -1801,15 +1815,11 @@ void setup() {
     wm.setAPCallback([](WiFiManager *mgr) {
         gfx->fillScreen(COL_BLACK);
         gfx->setTextColor(COL_GREEN);
-        gfx->setTextSize(2);
-        gfx->setCursor(10, 170);
-        gfx->print("Setup needed");
-        gfx->setCursor(10, 210);
-        gfx->print("Join WiFi:");
-        gfx->setCursor(10, 235);
-        gfx->print(mgr->getConfigPortalSSID().c_str());
-        gfx->setCursor(10, 275);
-        gfx->print("Then open 192.168.4.1");
+        gfx->setTextSize(TEXT_SIZE);
+        printCentered("Setup needed", 170);
+        printCentered("Join WiFi:", 210);
+        printCentered(mgr->getConfigPortalSSID(), 235);
+        printCentered("Then open 192.168.4.1", 275);
         presentG_fb();
     });
 
@@ -1861,11 +1871,9 @@ void setup() {
 
     gfx->fillScreen(COL_BLACK);
     gfx->setTextColor(COL_GREEN);
-    gfx->setTextSize(2);
-    gfx->setCursor(60, 215);
-    gfx->print("Connected!");
-    gfx->setCursor(30, 245);
-    gfx->print("IP: " + ipStr);
+    gfx->setTextSize(TEXT_SIZE);
+    printCentered("Connected!", 215);
+    printCentered("IP: " + ipStr, 245);
     presentG_fb();
     delay(4000);
 
@@ -1894,9 +1902,8 @@ void setup() {
     if (!jpegBuf || !decodeBuf || !historyOk) {
         gfx->fillScreen(COL_BLACK);
         gfx->setTextColor(COL_GREEN);
-        gfx->setTextSize(2);
-        gfx->setCursor(20, 215);
-        gfx->print("PSRAM alloc failed");
+        gfx->setTextSize(TEXT_SIZE);
+        printCentered("PSRAM alloc failed", SCREEN_MID_Y);
         presentG_fb();
         while (1) delay(5000);
     }
