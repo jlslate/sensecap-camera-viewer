@@ -463,8 +463,62 @@ int    g_camIds[MAX_CAMERAS];
 String g_camNames[MAX_CAMERAS];
 int    g_camCount = 0;
 
+// Every camera name seen so far, kept in NVS as "id<TAB>name" lines, so an
+// error can still name the camera when the NAS is unreachable. That's
+// usually exactly when a snapshot fails, and the live table above is empty
+// then: ssListCameras() clears it before asking the NASes, and at boot it
+// hasn't been filled yet.
+String g_nameCache;
+
+String cachedName(int id) {
+    String key = String(id) + "\t";
+    int pos = g_nameCache.startsWith(key) ? 0 : g_nameCache.indexOf("\n" + key);
+    if (pos < 0) return "";
+    if (pos > 0) pos++;  // skip the newline
+    int start = pos + key.length();
+    int end = g_nameCache.indexOf('\n', start);
+    return g_nameCache.substring(start, end < 0 ? g_nameCache.length() : end);
+}
+
+void loadNameCache() {
+    g_configPrefs.begin("camcache", true);
+    g_nameCache = g_configPrefs.getString("names", "");
+    g_configPrefs.end();
+}
+
+// Folds the live table into the cache: listed cameras with their current
+// names, plus any cached camera the latest list didn't include (e.g. its
+// NAS was down). Writes NVS only when something changed.
+void updateNameCache() {
+    String out;
+    for (int i = 0; i < g_camCount; i++) {
+        out += String(g_camIds[i]) + "\t" + g_camNames[i] + "\n";
+    }
+    int pos = 0;
+    while (pos < (int)g_nameCache.length()) {
+        int end = g_nameCache.indexOf('\n', pos);
+        if (end < 0) end = g_nameCache.length();
+        String line = g_nameCache.substring(pos, end);
+        pos = end + 1;
+        int tab = line.indexOf('\t');
+        if (tab <= 0) continue;
+        int id = line.substring(0, tab).toInt();
+        bool listed = false;
+        for (int i = 0; i < g_camCount; i++) if (g_camIds[i] == id) { listed = true; break; }
+        if (!listed) out += line + "\n";
+    }
+    if (out == g_nameCache) return;
+    g_nameCache = out;
+    g_configPrefs.begin("camcache", false);
+    g_configPrefs.putString("names", g_nameCache);
+    g_configPrefs.end();
+    Serial.println("[SS] camera name cache updated");
+}
+
 String cameraName(int id) {
     for (int i = 0; i < g_camCount; i++) if (g_camIds[i] == id) return g_camNames[i];
+    String cached = cachedName(id);
+    if (cached.length()) return cached;
     return "Cam " + String(id & 0xFFFF);
 }
 
@@ -1029,6 +1083,7 @@ bool ssListCameras() {
     bool ok1 = site2Configured() ? ssListCamerasForSite(1, json, first) : false;
     json += "]";
     g_camerasJson = json;
+    if (ok0 || ok1) updateNameCache();
     return ok0 || ok1;
 }
 
@@ -1727,6 +1782,7 @@ void setup() {
 
     loadSiteConfig();
     loadDisplayConfig();
+    loadNameCache();
 
     // Tested dropping WiFi TX power to minimum (WIFI_POWER_MINUS_1dBm) to
     // check for RF coupling into the display bus — made no difference, the
