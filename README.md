@@ -40,7 +40,13 @@ pio run -e sensecap_indicator_ota -t upload --upload-port <device-ip>
 
 The upload is password-protected. The first build on a machine generates a random password into `ota_password.txt` (gitignored) and builds it into the firmware; the OTA upload sends the same password. Keep that file: a device only accepts updates with the password it was built with, so losing the file, or building on a different machine, means the next update has to go over USB.
 
-During an update the screen shows "Updating firmware...", goes dark while it writes (writing flash scrambles the display), then shows "Update done, restarting" and reboots.
+What the screen shows during an update:
+
+1. "Updating firmware..." for about 2 seconds.
+2. The progress in 10% steps ("Updating firmware... 10%" through 90%), each lit for about ¾ second, with the screen dark in between. The display can't stay lit through the update: writing flash scrambles it, so the screen goes dark during each write and lights up only between writes. The pauses add about 7 seconds to an update.
+3. "Update done, restarting", then the device reboots.
+
+If the update fails, the screen shows "Firmware update failed (n)" with the error code, then goes to the screensaver after 30 seconds. The device keeps running its old firmware.
 
 ## First-time setup
 
