@@ -81,6 +81,35 @@ bool Arduino_ESP32RGBPanel::presentBuffer(uint16_t *fb, int16_t w, int16_t h)
 
 '''
 
+# Second, independent step: a way to re-sync the panel's DMA scanout. Flash
+# writes (NVS saves, OTA) stall the PSRAM reads scanout depends on, and the
+# panel can come back shifted, with part of the image wrapped to the other
+# side, until the DMA is restarted. ESP-IDF's CONFIG_LCD_RGB_RESTART_IN_VSYNC
+# would do that automatically but is off in the prebuilt Arduino libs, and
+# _panel_handle is private, so the firmware needs this method to do it.
+# Applied separately from the double-buffering patch above so libdeps that
+# already carry that patch still pick this one up.
+RESTART_HEADER_ANCHOR = "  bool presentBuffer(uint16_t *fb, int16_t w, int16_t h);"
+RESTART_HEADER_ADDITION = """
+
+  // --- scanout re-sync (added by tools/patch_gfx_double_buffer.py) ---
+  // Restarts the panel's DMA at the next VSYNC, fixing a horizontally
+  // shifted/wrapped picture. Harmless when already in sync.
+  bool restartScanout();"""
+
+RESTART_CPP_ADDITION = '''
+// --- scanout re-sync (added by tools/patch_gfx_double_buffer.py) ---
+bool Arduino_ESP32RGBPanel::restartScanout()
+{
+  if (_panel_handle == NULL)
+  {
+    return false;
+  }
+  return esp_lcd_rgb_panel_restart(_panel_handle) == ESP_OK;
+}
+
+'''
+
 
 def fail(message):
     sys.stderr.write("\n[patch_gfx] %s\n" % message)
@@ -149,6 +178,23 @@ def patch():
         changed = True
 
     print("[patch_gfx] double-buffering patch %s" % ("applied" if changed else "already present"))
+
+    restart_changed = False
+    text = read(header)
+    if "restartScanout" not in text:
+        if RESTART_HEADER_ANCHOR not in text:
+            fail("could not find the presentBuffer declaration to patch in %s" % header)
+        write(header, text.replace(RESTART_HEADER_ANCHOR, RESTART_HEADER_ANCHOR + RESTART_HEADER_ADDITION, 1))
+        restart_changed = True
+
+    text = read(source)
+    if "Arduino_ESP32RGBPanel::restartScanout" not in text:
+        if CPP_ANCHOR not in text:
+            fail("could not find the trailing #endif to append definitions to in %s" % source)
+        write(source, text.replace(CPP_ANCHOR, RESTART_CPP_ADDITION + CPP_ANCHOR, 1))
+        restart_changed = True
+
+    print("[patch_gfx] scanout re-sync patch %s" % ("applied" if restart_changed else "already present"))
 
 
 patch()

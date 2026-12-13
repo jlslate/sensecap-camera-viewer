@@ -30,6 +30,18 @@ pio run -t upload --upload-port <port>     # flash
 pio device monitor --port <port>           # serial console
 ```
 
+### Over-the-air updates
+
+Once a device runs OTA-capable firmware, later updates can go over WiFi:
+
+```
+pio run -e sensecap_indicator_ota -t upload --upload-port <device-ip>
+```
+
+The upload is password-protected. The first build on a machine generates a random password into `ota_password.txt` (gitignored) and builds it into the firmware; the OTA upload sends the same password. Keep that file: a device only accepts updates with the password it was built with, so losing the file, or building on a different machine, means the next update has to go over USB.
+
+During an update the screen shows "Updating firmware...", goes dark while it writes (writing flash scrambles the display), then shows "Update done, restarting" and reboots.
+
 ## First-time setup
 
 1. On first boot (or if saved WiFi can't be reached), the device opens a `SenseCAP-Setup` WiFi access point with a captive portal. Connect to it and fill in your WiFi credentials plus the NAS host/port/username/password.

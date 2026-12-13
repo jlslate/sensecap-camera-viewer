@@ -84,6 +84,7 @@
 #include <ArduinoJson.h>
 #include <Preferences.h>
 #include <WiFiManager.h>
+#include <ArduinoOTA.h>
 #include <time.h>
 #include "font/glcdfont.h"  // GFX library's built-in 5x7 font; see drawTextRaw()
 
@@ -523,6 +524,7 @@ void presentG_fb() {
     // down, informed by what this test actually shows.
     Cache_WriteBack_Addr((uint32_t)fbBuf[0], SCREEN_W * SCREEN_H * 2);
     rgbpanel->presentBuffer(fbBuf[0], SCREEN_W, SCREEN_H);
+    rgbpanel->restartScanout();  // content just changed, so the one-frame blank is invisible
     activeBuf = 0;
 }
 
@@ -651,6 +653,7 @@ void blitWindow(int xOff, int yOff) {
     }
     Cache_WriteBack_Addr((uint32_t)destFb, SCREEN_W * SCREEN_H * 2);
     bool ok = rgbpanel->presentBuffer(destFb, SCREEN_W, SCREEN_H);
+    rgbpanel->restartScanout();  // content just changed, so the one-frame blank is invisible
     Serial.printf("[BLIT] wrote fbBuf[%d]=%p, presentBuffer=%s\n", target, destFb, ok ? "OK" : "FAIL");
     activeBuf = target;
 }
@@ -736,6 +739,7 @@ void showHistoryOffset(int offset) {
     drawHistoryArrows(fbBuf[target], g_barCenterY, offset);
     Cache_WriteBack_Addr((uint32_t)fbBuf[target], SCREEN_W * SCREEN_H * 2);
     rgbpanel->presentBuffer(fbBuf[target], SCREEN_W, SCREEN_H);
+    rgbpanel->restartScanout();  // content just changed, so the one-frame blank is invisible
     activeBuf = target;
 }
 
@@ -826,6 +830,7 @@ void blitFit() {
 
     Cache_WriteBack_Addr((uint32_t)destFb, SCREEN_W * SCREEN_H * 2);
     bool ok = rgbpanel->presentBuffer(destFb, SCREEN_W, SCREEN_H);
+    rgbpanel->restartScanout();  // content just changed, so the one-frame blank is invisible
     Serial.printf("[BLIT-FIT] wrote fbBuf[%d]=%p, %dx%d @ (%d,%d), presentBuffer=%s\n",
         target, destFb, fitW, fitH, xOff, yOff, ok ? "OK" : "FAIL");
     activeBuf = target;
@@ -921,7 +926,10 @@ size_t ssGetSnapshot(int combinedCamId) {
             return 0;
         }
         WiFiClient *stream = http.getStreamPtr();
-        stream->setTimeout(8000);
+        // How long a stalled read waits for the next byte. 8s cut transfers
+        // off mid-image on a weak link (-77dBm, pings spiking to ~500ms);
+        // 15s rides out those stalls, and an incomplete read is retried below.
+        stream->setTimeout(15000);
         // readBytes(buf, len) doesn't stop just because the response ended —
         // it keeps polling until no new bytes arrive for the full timeout,
         // then gives up. That was costing ~8s per fetch regardless of file
@@ -941,10 +949,18 @@ size_t ssGetSnapshot(int combinedCamId) {
             sid = ""; return 0;
         }
         bool hasEOI = (got >= 2 && jpegBuf[got - 2] == 0xFF && jpegBuf[got - 1] == 0xD9);
+        bool lenMatch = contentLen < 0 || (size_t)contentLen == got;
         Serial.printf("[SS] %zu bytes site%d cam%d (Content-Length=%d, match=%s, EOI=%s)\n",
             got, site, camId, contentLen,
-            (contentLen < 0 || (size_t)contentLen == got) ? "yes" : "NO-MISMATCH",
+            lenMatch ? "yes" : "NO-MISMATCH",
             hasEOI ? "yes" : "MISSING");
+        // A read that stalled out partway through still starts with a valid
+        // JPEG header and decodes: the top of the frame, then flat gray.
+        // Never hand that on as a snapshot; retry once, then fail.
+        if (!lenMatch || !hasEOI) {
+            if (attempt == 0) { Serial.println("[SS] incomplete read, retrying"); continue; }
+            return 0;
+        }
         return got;
     }
     return 0;
@@ -1034,6 +1050,7 @@ void enterScreensaver() {
 void exitScreensaver() {
     digitalWrite(LCD_BL, HIGH);
 }
+
 
 // FT6336U TD_STATUS register (0x02): low nibble is the number of active
 // touch points, followed immediately by touch point 1's X/Y (registers
@@ -1171,6 +1188,7 @@ button:active{background:#444}
 <dt>Uptime</dt><dd id="s-uptime">&ndash;</dd>
 <dt>WiFi network</dt><dd id="s-ssid">&ndash;</dd>
 <dt>IP address</dt><dd id="s-ip">&ndash;</dd>
+<dt>Access point</dt><dd id="s-bssid">&ndash;</dd>
 <dt>Signal</dt><dd id="s-rssi">&ndash;</dd>
 <dt>WiFi drops</dt><dd id="s-drops">&ndash;</dd>
 </dl></details></div>
@@ -1225,6 +1243,7 @@ function renderStatus(d){
   setText('s-uptime',fmtUptime(d.uptimeS));
   setText('s-ssid',d.ssid||'\u2013');
   setText('s-ip',d.ip||'\u2013');
+  setText('s-bssid',d.bssid||'\u2013');
   setText('s-rssi',fmtRssi(d.rssi));
   setText('s-drops',d.wifiDrops?d.wifiDrops+' (last: '+(WIFI_REASONS[d.wifiLastReason]||'reason '+d.wifiLastReason)+')':'none since boot');
 }
@@ -1361,6 +1380,25 @@ volatile uint32_t g_wifiDrops      = 0;   // STA disconnects since boot
 volatile int      g_wifiLastReason = 0;   // wifi_err_reason_t of the latest one
 unsigned long     g_wifiDownSinceMs = 0;  // 0 while connected
 
+// Join the strongest access point broadcasting the SSID, not the first one
+// found. The core defaults to WIFI_FAST_SCAN, which stops at the first match;
+// on a multi-AP network the device sometimes landed on a distant AP (-77dBm
+// while sitting right next to another one, which gives -35dBm) and stayed
+// there until the link dropped. Sort-by-signal only applies to a full scan.
+// Set both on the WiFiSTA object (used by begin(ssid, pass), e.g. from the
+// setup portal) and in the stored STA config (used by the no-argument
+// begin() that WiFiManager's saved-credential path and wifiWatchdog() call).
+void preferStrongestAp() {
+    WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+    WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+    wifi_config_t conf;
+    if (esp_wifi_get_config(WIFI_IF_STA, &conf) == ESP_OK) {
+        conf.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+        conf.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
+        esp_wifi_set_config(WIFI_IF_STA, &conf);
+    }
+}
+
 void onWifiDisconnected(WiFiEvent_t, WiFiEventInfo_t info) {
     g_wifiDrops++;
     g_wifiLastReason = info.wifi_sta_disconnected.reason;
@@ -1389,6 +1427,7 @@ void wifiWatchdog() {
         lastRetryMs = millis();
         Serial.printf("[WIFI] retrying, down %lus\n", (millis() - g_wifiDownSinceMs) / 1000);
         WiFi.disconnect();
+        preferStrongestAp();
         WiFi.begin();  // saved credentials from the WiFiManager setup
     }
 }
@@ -1485,6 +1524,62 @@ void handleTriggerRequest(const char *path) {
     pendingMotion = true;
 }
 
+// Over-the-air updates via ArduinoOTA (espota, port 3232). OTA_PASSWORD comes
+// from tools/ota_password.py, which keeps it in the gitignored
+// ota_password.txt — see platformio.ini for the upload command.
+//
+// The screen can't show progress: flash writes stall the PSRAM reads the RGB
+// panel's DMA scans out from, so anything on screen during the write
+// scrambles across the display (seen on the first OTA). Instead the device
+// says what's about to happen, goes dark for the write, and lights up again
+// with the result.
+void drawOtaMessage(const String &msg) {
+    exitScreensaver();
+    gfx->fillScreen(COL_BLACK);
+    gfx->setTextColor(COL_GREEN);
+    gfx->setTextSize(2);
+    // Centered both ways: the built-in font is 6x8 per character at size 1.
+    int w = msg.length() * 6 * 2;
+    gfx->setCursor(max(0, (SCREEN_W - w) / 2), (SCREEN_H - 8 * 2) / 2);
+    gfx->print(msg);
+    presentG_fb();
+}
+
+void setupOta() {
+    ArduinoOTA.setHostname("sensecap-viewer");
+    ArduinoOTA.setPassword(OTA_PASSWORD);
+    ArduinoOTA.onStart([]() {
+        Serial.println("[OTA] start");
+        drawOtaMessage("Updating firmware...");
+        delay(2000);  // long enough to read before the screen goes dark
+        gfx->fillScreen(COL_BLACK);
+        presentG_fb();
+        digitalWrite(LCD_BL, LOW);
+    });
+    ArduinoOTA.onProgress([](unsigned int done, unsigned int total) {
+        static int lastPct = -1;
+        int pct = total ? (int)(done * 100ULL / total) : 0;
+        if (pct / 10 != lastPct / 10) {  // log every 10%, not every packet
+            lastPct = pct;
+            Serial.printf("[OTA] %d%%\n", pct);
+        }
+    });
+    ArduinoOTA.onEnd([]() {
+        Serial.println("[OTA] done, rebooting");
+        drawOtaMessage("Update done, restarting");
+        delay(1500);
+    });
+    ArduinoOTA.onError([](ota_error_t err) {
+        Serial.printf("[OTA] error %u\n", (unsigned)err);
+        exitScreensaver();
+        drawError("Firmware update failed (" + String((unsigned)err) + ")");
+        lastActivity = millis();  // let it time out to the screensaver
+        appState = S_ERROR;
+    });
+    ArduinoOTA.begin();
+    Serial.println("[BOOT] OTA ready on :3232");
+}
+
 void setupWebServer() {
     webServer.on("/", HTTP_GET, [](){
         webServer.send(200, "text/html", PAGE_HTML);
@@ -1505,6 +1600,7 @@ void setupWebServer() {
             + ",\"rssi\":" + String(WiFi.RSSI())
             + ",\"ip\":\"" + WiFi.localIP().toString() + "\""
             + ",\"ssid\":\"" + ssid + "\""
+            + ",\"bssid\":\"" + WiFi.BSSIDstr() + "\""
             + ",\"wifiDrops\":" + String((unsigned)g_wifiDrops)
             + ",\"wifiLastReason\":" + String((int)g_wifiLastReason)
             + "}";
@@ -1600,10 +1696,12 @@ void setupWebServer() {
             g_snapDelayMs = min((unsigned long)(secs * 1000.0f + 0.5f), MAX_SNAP_DELAY_MS);
         }
         saveDisplayConfig();
+        rgbpanel->restartScanout();  // NVS writes just stalled PSRAM; see restartScanout()
 
         webServer.send(200, "text/html", settingsPageHtml("Saved. New settings will be used on the next fetch."));
     });
     webServer.begin();
+    setupOta();
     Serial.println("[BOOT] Web server on :80");
 }
 
@@ -1621,6 +1719,7 @@ void setup() {
     // normal power so WiFi range/reliability isn't needlessly degraded.
     WiFi.mode(WIFI_STA);
     WiFi.setAutoReconnect(true);
+    preferStrongestAp();
     WiFi.onEvent(onWifiDisconnected, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
 
 #if USE_TJPG_DECODER
@@ -1842,6 +1941,7 @@ void setup() {
 
 void loop() {
     wifiWatchdog();
+    ArduinoOTA.handle();
     webServer.handleClient();
 
     if (pendingMotion && !processing && millis() - pendingAtMs >= pendingWaitMs) {
@@ -1884,14 +1984,18 @@ void loop() {
             lastActivity = millis();
             appState = S_IMAGE;
         } else {
-            drawError("Snapshot failed cam" + String(camId));
+            drawError("Snapshot failed: " + cameraName(camId));
+            // Same timeout as an image, so the error doesn't sit on screen
+            // until the next successful fetch; a tap brings back the last
+            // good frame from history.
+            lastActivity = millis();
             appState = S_ERROR;
         }
         processing = false;
     }
 
     // Screensaver timeout — blank screen and kill backlight
-    if (appState == S_IMAGE &&
+    if ((appState == S_IMAGE || appState == S_ERROR) &&
         (millis() - lastActivity) > saverMs) {
         enterScreensaver();
         appState = S_SCREENSAVER;
@@ -1922,8 +2026,11 @@ void loop() {
         int tx = 0, ty = 0;
         bool touching = readTouch(tx, ty);
         if (touching && !wasTouching) {
+            // Any tap re-syncs the display, so a picture that split while it
+            // sat on screen can be fixed by touching it.
+            rgbpanel->restartScanout();
             lastActivity = millis();
-            if (appState == S_SCREENSAVER) {
+            if (appState == S_SCREENSAVER || appState == S_ERROR) {
                 if (g_historyCount > 0) {
                     exitScreensaver();
                     showHistoryOffset(0);
