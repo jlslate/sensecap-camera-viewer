@@ -46,7 +46,7 @@ What the screen shows during an update:
 2. The progress in 10% steps ("Updating firmware... 10%" through 90%), each lit for about ¾ second, with the screen dark in between. The display can't stay lit through the update: writing flash scrambles it, so the screen goes dark during each write and lights up only between writes. The pauses add about 7 seconds to an update.
 3. "Update done, restarting", then the device reboots.
 
-If the update fails, the screen shows "Firmware update failed (n)" with the error code, then goes to the screensaver after 30 seconds. The device keeps running its old firmware.
+If the update fails, the screen shows "Firmware update failed (n)" with the error code, then goes to the screensaver after 30 seconds. The device keeps running its old firmware, so it's safe to run the upload again. Error 4 usually means the upload stalled on the network: the uploader gives up when the device doesn't acknowledge a chunk within 10 seconds, and the device waits up to 10 seconds for each chunk before giving up itself.
 
 ## First-time setup
 
@@ -98,14 +98,19 @@ Bare numeric `cam=<id>` values (old-style rules) always resolve against the firs
 | `uptimeS` | Seconds since boot |
 | `rssi` | WiFi signal strength in dBm (−60 or higher is strong, below −80 is weak) |
 | `ip`, `ssid` | Current IP address and WiFi network |
+| `bssid` | MAC address of the access point the device is connected to |
 | `wifiDrops` | WiFi disconnects since boot |
 | `wifiLastReason` | ESP-IDF `wifi_err_reason_t` code of the latest disconnect (e.g. `200` beacon timeout, `201` network not found) |
 
 The main page shows these under **Device status**, below the State line.
 
-## WiFi recovery
+## WiFi
 
-If the WiFi link drops after boot, the device retries with its saved credentials every 30 seconds until it reconnects. It does not reboot for this, because a boot that can't reach the saved network opens the setup portal instead. A non-zero `wifiDrops` on a device that's still answering means it recovered on its own.
+**Power saving is off.** The ESP32 normally sleeps its radio between the access point's beacons, which on some networks added up to ~660 ms of latency even at a strong signal (−36 dBm). That slowed snapshots and made over-the-air updates time out. The device is always on mains power, so the firmware keeps the radio awake (`WiFi.setSleep(false)`). Average ping dropped from 134 ms to about 49 ms on the network where this showed up.
+
+**Strongest access point.** On a network with several access points, the device scans every channel and joins the one with the strongest signal for the saved network name, at boot and on every reconnect. Without this, the ESP32 joins the first access point it hears, which can be a distant one. The **Access point** line under Device status (`bssid` in `/status`) shows which one it's on.
+
+**Recovery.** If the WiFi link drops after boot, the device retries with its saved credentials every 30 seconds until it reconnects. It does not reboot for this, because a boot that can't reach the saved network opens the setup portal instead. A non-zero `wifiDrops` on a device that's still answering means it recovered on its own.
 
 ## Known hardware quirks
 
