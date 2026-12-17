@@ -1614,6 +1614,10 @@ int g_otaLastStep = -1;  // last 10% step shown, reset per update
 void setupOta() {
     ArduinoOTA.setHostname("sensecap-viewer");
     ArduinoOTA.setPassword(OTA_PASSWORD);
+    // Default is 1s to wait for the next chunk; on the Beachy network, with
+    // pings spiking to ~660ms, uploads aborted around 20% with espota
+    // reporting "timed out". A slow chunk should wait, not kill the update.
+    ArduinoOTA.setTimeout(10000);
     ArduinoOTA.onStart([]() {
         Serial.println("[OTA] start");
         g_otaLastStep = 0;
@@ -1790,6 +1794,11 @@ void setup() {
     // normal power so WiFi range/reliability isn't needlessly degraded.
     WiFi.mode(WIFI_STA);
     WiFi.setAutoReconnect(true);
+    // No modem power save: the device is always on mains power, and sleeping
+    // the radio between beacons added up to ~660ms of latency on some APs
+    // (seen on the Beachy network at -36dBm), slowing snapshots and
+    // stalling OTA uploads.
+    WiFi.setSleep(false);
     preferStrongestAp();
     WiFi.onEvent(onWifiDisconnected, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
 
